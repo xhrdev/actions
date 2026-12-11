@@ -5,6 +5,20 @@ on:
     branches:
       - master
   workflow_call:
+    inputs:
+      # The workflow file to dispatch on the PR's base branch once the squash
+      # has landed, e.g. release.yml. An automerged squash is pushed as this
+      # run's GITHUB_TOKEN identity, and pushes made with it fire no `push`
+      # workflows — so whatever the caller ships on push silently never runs
+      # for the bump: it gates green in its PR run, merges, and sits
+      # undeployed (status's #2 did exactly that). `workflow_dispatch` is one
+      # of github's two documented exceptions to that suppression, so the
+      # chain that merges can also release. Unset keeps the old behavior
+      # exactly; a caller that sets this must also grant `actions: write` on
+      # the call, or the dispatch answers 403.
+      release-workflow:
+        required: false
+        type: string
 
 defaults:
   run:
@@ -38,3 +52,43 @@ jobs:
         env:
           PR_URL: ${{github.event.pull_request.html_url}}
           GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
+
+  # Only for callers that passed `release-workflow`. A human PR skips the
+  # job above and skips this one with it.
+  release-after-automerge:
+    needs:
+      - dependabot-approve-and-automerge
+    if: ${{ inputs.release-workflow != '' }}
+    runs-on: ubuntu-slim # https://docs.github.com/en/actions/reference/runners/github-hosted-runners#single-cpu-runners
+    timeout-minutes: 7
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Dispatch the caller's release workflow for the merged base branch
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{github.event.pull_request.html_url}}
+          RELEASE_WORKFLOW: ${{ inputs.release-workflow }}
+          BASE_REF: ${{github.event.pull_request.base.ref}}
+        run: |
+          # Auto-merge is armed by the job before this one; github lands the
+          # squash the moment the review posts — usually before this step
+          # starts. The poll is for the times it does not, capped at five
+          # minutes.
+          state=OPEN
+          for _ in $(seq 1 30); do
+            state=$(gh pr view "$PR_URL" --json state --jq .state)
+            if [ "$state" != 'OPEN' ]; then break; fi
+            sleep 10
+          done
+
+          if [ "$state" = 'MERGED' ]; then
+            gh workflow run "$RELEASE_WORKFLOW" --ref "$BASE_REF"
+            echo "dispatched ${RELEASE_WORKFLOW} for ${BASE_REF}"
+          else
+            # Superseded or closed unmerged — dependabot's own
+            # housekeeping, not a failure of anything the caller runs.
+            echo "PR is ${state}, not merged — nothing to release."
+          fi
