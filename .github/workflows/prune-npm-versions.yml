@@ -1,0 +1,68 @@
+name: prune npm versions
+on:
+  workflow_call:
+    inputs:
+      owner:
+        required: true
+        type: string
+      # space-separated npm package names owned by `owner`
+      packages:
+        required: true
+        type: string
+      keep-n:
+        required: false
+        type: number
+        default: 2
+    secrets:
+      token:
+        required: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prune:
+    runs-on: ubuntu-slim # https://docs.github.com/en/actions/reference/runners/github-hosted-runners#single-cpu-runners
+    timeout-minutes: 10
+    steps:
+      # npm packages have no retention setting (unlike Actions artefacts), so
+      # every published version is stored — and metered against the org's
+      # included storage quota — until it is deleted by hand. This prunes the
+      # same Sunday cron that prunes the container images: keep-n keeps the
+      # newest keep-n versions of each package, e.g. keep-n: 2 leaves the
+      # current release plus the one before it for a mid-rollout
+      # `npm install xhrdev@^1` to still resolve. per_page=100 assumes the
+      # weekly run never lets a package drift past 100 versions, which needs
+      # ~two years of unpublishes at this repo's release cadence.
+      - name: Prune old npm package versions
+        env:
+          GH_TOKEN: ${{ secrets.token }}
+          OWNER: ${{ inputs.owner }}
+          KEEP_N: ${{ inputs.keep-n }}
+        run: |
+          failed=0
+          for pkg in ${{ inputs.packages }}; do
+            echo "==> npm/${pkg}: keeping newest ${KEEP_N}"
+            # versions come back newest-first, but sort explicitly so the
+            # delete set is stable even if the API ordering ever changes
+            ids=$(gh api "/orgs/${OWNER}/packages/npm/${pkg}/versions?per_page=100" \
+              --jq "sort_by(.created_at) | reverse | .[${KEEP_N}:] | .[].id") || {
+              echo "  listing failed — does npm/${pkg} exist in ${OWNER}?"
+              failed=1
+              continue
+            }
+            if [ -z "$ids" ]; then
+              echo "  nothing to delete"
+              continue
+            fi
+            for id in $ids; do
+              if gh api -X DELETE "/orgs/${OWNER}/packages/npm/${pkg}/versions/${id}"; then
+                echo "  deleted version id ${id}"
+              else
+                echo "  failed to delete version id ${id}"
+                failed=1
+              fi
+            done
+          done
+          exit $failed
